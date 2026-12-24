@@ -1,0 +1,25 @@
+{
+  "dependencies": [
+    "."
+  ],
+  "python_version": "3.11",
+  "graphs": {
+    "agent": "./src/vornet_agent/agent.py:graph"
+  },
+  "env": ".env",
+  "store": {
+    "path": "./src/vornet_agent/memory/store.py:generate_store"
+  },
+"http": {
+  "cors": {
+    "allow_origins": [
+      "https://smith.langchain.com",
+      "http://localhost:3000",
+      "http://127.0.0.1:3000"
+    ],
+    "allow_credentials": true,
+    "allow_methods": ["*"],
+    "allow_headers": ["*"]
+  }
+}
+}

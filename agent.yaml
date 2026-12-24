@@ -1,0 +1,61 @@
+version: 1
+name: vornet-agent
+runtime: python
+template: react_agent
+mode: proxy
+model:
+  provider: groq
+  name: vornet-ai
+  base_url: null
+  api_key_env_override: null
+  package: null
+  options: {}
+memory:
+  short_term:
+    backend: server
+    path: data/checkpoints.sqlite
+  long_term:
+    enabled: true
+    backend: sqlite
+    path: data/memory.sqlite
+    semantic_search: false
+    embeddings:
+      mode: provider
+      provider: openai
+      model: text-embedding-3-small
+      dims: 1536
+      fields:
+      - $
+middleware:
+  custom: []
+  model_call_limit:
+    enabled: true
+    run_limit: 20
+  tool_call_limit:
+    enabled: true
+    run_limit: 30
+  tool_retry:
+    enabled: true
+    max_retries: 2
+frontend:
+  enabled: true
+  kind: agent_chat_ui
+  proxy_prefix: /api/agent
+  generative_ui: false
+ports:
+  frontend: 3000
+  agent: 2024
+observability:
+  langsmith: true
+  project: vornet-agent
+deploy:
+  target: null
+  backend:
+    provider: null
+    deployment_type: serverless
+  frontend:
+    provider: null
+    deployment_type: serverless
+environments:
+- dev
+- prod
