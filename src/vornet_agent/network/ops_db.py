@@ -3,13 +3,24 @@
 from __future__ import annotations
 
 import json
+import logging
+import time
 from datetime import datetime, timezone
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
 from vornet_agent.config import settings
 
+logger = logging.getLogger(__name__)
+
 _pool: ConnectionPool | None = None
+_cache: dict[tuple, tuple[float, object]] = {}
+CACHE_TTL = 30  # detik
+
+_ALLOWED_AUDIT_STATUS = {
+    "started", "awaiting_approval", "applied", "rejected",
+    "rolled_back", "failed", "completed", "success", "escalated", "error",
+}
 
 
 def _now() -> str:
@@ -23,7 +34,12 @@ def get_pool() -> ConnectionPool:
             settings.vornet_db_url or settings.effective_lg_db_url,
             min_size=1,
             max_size=5,
-            kwargs={"autocommit": True, "row_factory": dict_row},
+            timeout=15,
+            kwargs={
+                "autocommit": True,
+                "row_factory": dict_row,
+                "options": "-c statement_timeout=15000",
+            },
         )
     return _pool
 
@@ -38,6 +54,21 @@ def query_one(sql: str, params: tuple = ()) -> dict | None:
         return conn.execute(sql, params).fetchone()
 
 
+def query_all_cached(sql: str, params: tuple = (), ttl: int = CACHE_TTL) -> list[dict]:
+    key = (sql, params)
+    now = time.time()
+    hit = _cache.get(key)
+    if hit and (now - hit[0]) < ttl:
+        return hit[1]  # type: ignore
+    data = query_all(sql, params)
+    _cache[key] = (now, data)
+    return data
+
+
+def clear_cache() -> None:
+    _cache.clear()
+
+
 def execute(sql: str, params: tuple = ()) -> int:
     with get_pool().connection() as conn:
         cur = conn.execute(sql, params)
@@ -45,16 +76,21 @@ def execute(sql: str, params: tuple = ()) -> int:
 
 
 def add_audit(actor: str, action: str, target: str, detail: str, status: str = "success") -> None:
-    with get_pool().connection() as conn:
-        conn.execute(
-            "INSERT INTO ai_tasks (task_type, status, summary, result) VALUES (%s,%s,%s,%s::jsonb)",
-            (
-                action,
-                status,
-                f"{actor} -> {target}",
-                json.dumps({"actor": actor, "target": target, "detail": detail}),
-            ),
-        )
+    safe_status = status if status in _ALLOWED_AUDIT_STATUS else "completed"
+    try:
+        with get_pool().connection() as conn:
+            conn.execute(
+                "INSERT INTO ai_tasks (task_type, status, summary, result, completed_at) "
+                "VALUES (%s,%s,%s,%s::jsonb, now())",
+                (
+                    action,
+                    safe_status,
+                    f"{actor} -> {target}",
+                    json.dumps({"actor": actor, "target": target, "detail": detail}),
+                ),
+            )
+    except Exception as e:
+        logger.warning("add_audit failed (actor=%s action=%s): %s", actor, action, e)
 
 
 def get_latest_config(device_id: str) -> dict | None:
@@ -89,6 +125,7 @@ def update_config_content(device_id: str, new_content: str, note: str) -> int:
         (device_id, new_v, new_content, note, "ai"),
     )
     execute("UPDATE devices SET live_config=%s, last_seen_at=now() WHERE id=%s", (new_content, device_id))
+    clear_cache()
     return new_v
 
 
@@ -107,4 +144,5 @@ def rollback_config(device_id: str, version: int, note: str = "manual rollback")
         (device_id, new_v, row["content"], f"rollback to v{version}: {note}", "ai"),
     )
     execute("UPDATE devices SET live_config=%s, last_seen_at=now() WHERE id=%s", (row["content"], device_id))
+    clear_cache()
     return new_v

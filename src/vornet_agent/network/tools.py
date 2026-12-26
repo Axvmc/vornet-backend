@@ -1,18 +1,24 @@
-﻿"""Network tools backed by Neon Postgres."""
+﻿"""Network tools backed by Neon Postgres + optional Secure SSH driver."""
 
 from __future__ import annotations
 
 import difflib
+import os
 from langchain_core.tools import tool
 from langgraph.types import interrupt
 
-from vornet_agent.network import ops_db
+from vornet_agent.network import ops_db, ssh_driver
+
+
+def _use_ssh(dev: dict) -> bool:
+    mode = os.getenv("NETWORK_DRIVER", "sim").lower()
+    return mode == "ssh" and bool(dev.get("ssh_host"))
 
 
 @tool
-def list_devices() -> str:
+async def list_devices() -> str:
     """List all network devices with ID, name, IP, vendor, site, status."""
-    rows = ops_db.query_all("SELECT id::text, name, ip, vendor, site, status FROM devices ORDER BY name")
+    rows = ops_db.query_all_cached("SELECT id::text, name, ip, vendor, site, status FROM devices ORDER BY name")
     if not rows:
         return "No devices found."
     return "\n".join(
@@ -22,12 +28,14 @@ def list_devices() -> str:
 
 
 @tool
-def list_alerts(status: str = "open") -> str:
+async def list_alerts(status: str = "open") -> str:
     """List alerts by status ('open' or 'all')."""
     if status == "all":
-        rows = ops_db.query_all("SELECT * FROM alerts ORDER BY first_seen_at DESC")
+        rows = ops_db.query_all_cached("SELECT * FROM alerts ORDER BY first_seen_at DESC")
     else:
-        rows = ops_db.query_all("SELECT * FROM alerts WHERE status=%s ORDER BY first_seen_at DESC", (status,))
+        rows = ops_db.query_all_cached(
+            "SELECT * FROM alerts WHERE status=%s ORDER BY first_seen_at DESC", (status,)
+        )
     if not rows:
         return "No alerts found."
     return "\n".join(
@@ -37,21 +45,21 @@ def list_alerts(status: str = "open") -> str:
 
 
 @tool
-def diagnose_device(device_id: str) -> str:
+async def diagnose_device(device_id: str) -> str:
     """Compact full context for a device: status + abnormal interfaces + alerts + config version."""
     dev = ops_db.query_one(
-        "SELECT id::text, name, ip, vendor, site, status, live_config FROM devices WHERE id=%s",
+        "SELECT id::text, name, ip, vendor, site, status, ssh_host, ssh_port, ssh_user, live_config FROM devices WHERE id=%s",
         (device_id,),
     )
     if not dev:
         return f"Device {device_id} not found."
 
-    ifaces = ops_db.query_all(
+    ifaces = ops_db.query_all_cached(
         "SELECT name, status, rx_errors, tx_utilization, description FROM interfaces WHERE device_id=%s",
         (device_id,),
     )
     bad = [i for i in ifaces if i["rx_errors"] > 0 or i["status"] != "up"]
-    alerts = ops_db.query_all(
+    alerts = ops_db.query_all_cached(
         "SELECT id::text, level, title, status FROM alerts WHERE device_id=%s ORDER BY first_seen_at DESC LIMIT 5",
         (device_id,),
     )
@@ -74,12 +82,27 @@ def diagnose_device(device_id: str) -> str:
 
 
 @tool
-def get_running_config(device_id: str) -> str:
-    """Read live running config ONCE for a device."""
-    dev = ops_db.query_one("SELECT live_config FROM devices WHERE id=%s", (device_id,))
-    if not dev or not dev.get("live_config"):
+async def get_running_config(device_id: str) -> str:
+    """Read live running config ONCE for a device (SSH if enabled, else DB)."""
+    dev = ops_db.query_one(
+        "SELECT id::text, name, ip, vendor, ssh_host, ssh_port, ssh_user, live_config FROM devices WHERE id=%s",
+        (device_id,),
+    )
+    if not dev:
+        return f"Device {device_id} not found."
+
+    if _use_ssh(dev):
+        res = await ssh_driver.ssh_get_running_config(dev)
+        if not res.ok:
+            return f"SSH read failed: {res.stderr}"
+        content = res.stdout
+    else:
+        content = dev.get("live_config") or ""
+
+    if not content:
         return f"No live config for {device_id}."
-    lines = dev["live_config"].splitlines()
+
+    lines = content.splitlines()
     shown = "\n".join(lines[:60])
     suffix = f"\n... ({len(lines)-60} lines truncated)" if len(lines) > 60 else ""
     latest = ops_db.get_latest_config(device_id)
@@ -88,13 +111,25 @@ def get_running_config(device_id: str) -> str:
 
 
 @tool
-def propose_and_apply_config_change(device_id: str, new_commands: str, reason: str) -> str:
-    """Propose config change; requires human approval via interrupt(); auto-backup + verify."""
-    dev = ops_db.query_one("SELECT live_config FROM devices WHERE id=%s", (device_id,))
-    if not dev or not dev.get("live_config"):
-        return f"Device {device_id} not found or has no live config."
+async def propose_and_apply_config_change(device_id: str, new_commands: str, reason: str) -> str:
+    """Propose config change; requires human approval via interrupt(); auto-backup + verify + rollback."""
+    dev = ops_db.query_one(
+        "SELECT id::text, name, ip, vendor, ssh_host, ssh_port, ssh_user, live_config FROM devices WHERE id=%s",
+        (device_id,),
+    )
+    if not dev:
+        return f"Device {device_id} not found."
 
-    old_cfg = dev["live_config"]
+    if _use_ssh(dev):
+        cur = await ssh_driver.ssh_get_running_config(dev)
+        if not cur.ok:
+            return f"SSH read failed: {cur.stderr}"
+        old_cfg = cur.stdout
+    else:
+        old_cfg = dev.get("live_config") or ""
+        if not old_cfg:
+            return f"Device {device_id} has no live config."
+
     if new_commands.strip().startswith("hostname"):
         new_cfg = new_commands
     else:
@@ -118,23 +153,67 @@ def propose_and_apply_config_change(device_id: str, new_commands: str, reason: s
         return f"Perubahan config pada {device_id} DITOLAK operator."
 
     backup_v = ops_db.backup_config(device_id, note=f"auto-backup before change: {reason}")
-    new_v = ops_db.update_config_content(device_id, new_cfg, note=f"applied by AI: {reason}")
-    ops_db.add_audit("ai", "config_applied", device_id, f"backup=v{backup_v}, applied=v{new_v}, reason={reason}", "success")
+
+    if _use_ssh(dev):
+        apply_res = await ssh_driver.ssh_apply_config(dev, new_commands)
+        if not apply_res.ok:
+            ops_db.add_audit("ai", "config_apply_failed", device_id, apply_res.stderr, "failed")
+            return f"Apply SSH gagal: {apply_res.stderr}"
+
+        # Verify: pastikan perangkat masih reachable & config bisa dibaca
+        after = await ssh_driver.ssh_get_running_config(dev)
+        if not after.ok:
+            # Auto-rollback ke konfigurasi lama
+            rb = await ssh_driver.ssh_apply_config(dev, old_cfg)
+            rb_v = ops_db.rollback_config(device_id, backup_v, note="auto-rollback: verify failed")
+            ops_db.add_audit(
+                "ai-auto", "auto_rollback", device_id,
+                f"verify failed; restored v{backup_v} as v{rb_v}; rb_ok={rb.ok}", "rollback"
+            )
+            return f"Verify gagal setelah apply. Auto-rollback ke v{backup_v} (aktif v{rb_v})."
+
+        new_v = ops_db.update_config_content(device_id, after.stdout or new_cfg, note=f"applied via SSH: {reason}")
+    else:
+        new_v = ops_db.update_config_content(device_id, new_cfg, note=f"applied by AI: {reason}")
+
+    ops_db.add_audit(
+        "ai", "config_applied", device_id,
+        f"backup=v{backup_v}, applied=v{new_v}, reason={reason}", "success"
+    )
     return f"SUCCESS: config diterapkan pada {device_id}. Auto-backup=v{backup_v}, config baru=v{new_v}.\nDiff:\n{diff}"
 
 
 @tool
-def rollback_device_config(device_id: str, target_version: int) -> str:
+async def rollback_device_config(device_id: str, target_version: int) -> str:
     """Rollback a device configuration to a previous snapshot version."""
-    try:
+    dev = ops_db.query_one(
+        "SELECT id::text, name, ip, vendor, ssh_host, ssh_port, ssh_user FROM devices WHERE id=%s",
+        (device_id,),
+    )
+    if not dev:
+        return f"Device {device_id} not found."
+
+    row = ops_db.query_one(
+        "SELECT content FROM config_snapshots WHERE device_id=%s AND version=%s",
+        (device_id, target_version),
+    )
+    if not row:
+        return f"Version {target_version} not found for {device_id}."
+
+    if _use_ssh(dev):
+        res = await ssh_driver.ssh_apply_config(dev, row["content"])
+        if not res.ok:
+            return f"Rollback SSH gagal: {res.stderr}"
+        new_v = ops_db.rollback_config(device_id, target_version, note="manual/ai rollback (SSH)")
+    else:
         new_v = ops_db.rollback_config(device_id, target_version, note="manual/ai rollback")
-        ops_db.add_audit("ai", "config_rollback", device_id, f"restored v{target_version} as v{new_v}", "success")
-        return f"SUCCESS: {device_id} rollback ke v{target_version} (aktif sebagai v{new_v})."
-    except Exception as exc:
-        return f"Rollback gagal: {exc}"
+
+    ops_db.add_audit("ai", "config_rollback", device_id, f"restored v{target_version} as v{new_v}", "success")
+    return f"SUCCESS: {device_id} rollback ke v{target_version} (aktif sebagai v{new_v})."
+
 
 @tool
-def get_device_health(device_id: str) -> str:
+async def get_device_health(device_id: str) -> str:
     """Get device status, abnormal interfaces, and latest config version."""
     dev = ops_db.query_one(
         "SELECT id::text, name, status, vendor, site FROM devices WHERE id=%s",
@@ -142,7 +221,7 @@ def get_device_health(device_id: str) -> str:
     )
     if not dev:
         return f"Device {device_id} not found."
-    ifaces = ops_db.query_all(
+    ifaces = ops_db.query_all_cached(
         "SELECT name, status, rx_errors, tx_utilization, description FROM interfaces WHERE device_id=%s",
         (device_id,),
     )

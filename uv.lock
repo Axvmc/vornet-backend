@@ -1880,6 +1880,7 @@ version = "0.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "asyncssh" },
+    { name = "colorama" },
     { name = "httpx" },
     { name = "langchain" },
     { name = "langchain-groq" },
@@ -1903,6 +1904,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "asyncssh", specifier = ">=2.24.2" },
+    { name = "colorama", specifier = ">=0.4.6" },
     { name = "httpx", specifier = ">=0.29.0" },
     { name = "langchain", specifier = ">=1.0" },
     { name = "langchain-groq", specifier = ">=1.0" },
