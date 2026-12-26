@@ -11,6 +11,8 @@ from vornet_agent.network import ops_db, ssh_driver
 
 
 def _use_ssh(dev: dict) -> bool:
+    if os.getenv("DEMO_MODE", "false").lower() == "true":
+        return False
     mode = os.getenv("NETWORK_DRIVER", "sim").lower()
     return mode == "ssh" and bool(dev.get("ssh_host"))
 
@@ -18,7 +20,7 @@ def _use_ssh(dev: dict) -> bool:
 @tool
 async def list_devices() -> str:
     """List all network devices with ID, name, IP, vendor, site, status."""
-    rows = ops_db.query_all_cached("SELECT id::text, name, ip, vendor, site, status FROM devices ORDER BY name")
+    rows = ops_db.query_all("SELECT id::text, name, ip, vendor, site, status FROM devices ORDER BY name")
     if not rows:
         return "No devices found."
     return "\n".join(
@@ -31,9 +33,9 @@ async def list_devices() -> str:
 async def list_alerts(status: str = "open") -> str:
     """List alerts by status ('open' or 'all')."""
     if status == "all":
-        rows = ops_db.query_all_cached("SELECT * FROM alerts ORDER BY first_seen_at DESC")
+        rows = ops_db.query_all("SELECT * FROM alerts ORDER BY first_seen_at DESC")
     else:
-        rows = ops_db.query_all_cached(
+        rows = ops_db.query_all(
             "SELECT * FROM alerts WHERE status=%s ORDER BY first_seen_at DESC", (status,)
         )
     if not rows:
@@ -54,12 +56,15 @@ async def diagnose_device(device_id: str) -> str:
     if not dev:
         return f"Device {device_id} not found."
 
-    ifaces = ops_db.query_all_cached(
+    ifaces = ops_db.query_all(
         "SELECT name, status, rx_errors, tx_utilization, description FROM interfaces WHERE device_id=%s",
         (device_id,),
     )
-    bad = [i for i in ifaces if i["rx_errors"] > 0 or i["status"] != "up"]
-    alerts = ops_db.query_all_cached(
+    bad = [
+        i for i in ifaces
+        if (i.get("rx_errors") or 0) > 0 or (i.get("status") or "").lower() != "up"
+    ]
+    alerts = ops_db.query_all(
         "SELECT id::text, level, title, status FROM alerts WHERE device_id=%s ORDER BY first_seen_at DESC LIMIT 5",
         (device_id,),
     )
@@ -68,7 +73,10 @@ async def diagnose_device(device_id: str) -> str:
     lines = [f"Device {dev['id']} ({dev['name']}) status={dev['status']} vendor={dev['vendor']} site={dev['site']}"]
     if bad:
         for i in bad:
-            lines.append(f"  ABNORMAL {i['name']}: status={i['status']} rx_errors={i['rx_errors']} util={i['tx_utilization']}% desc={i['description']}")
+            lines.append(
+                f"  ABNORMAL {i['name']}: status={i['status']} rx_errors={i['rx_errors']} "
+                f"util={i['tx_utilization']}% desc={i['description']}"
+            )
     else:
         lines.append("  All interfaces healthy.")
     if alerts:
@@ -135,6 +143,11 @@ async def propose_and_apply_config_change(device_id: str, new_commands: str, rea
     else:
         new_cfg = old_cfg.rstrip() + "\n" + new_commands.strip() + "\n"
 
+    # Idempotent guard: jangan backup/apply kalau config sudah sama persis
+    if new_cfg.strip() == old_cfg.strip():
+        ops_db.add_audit("ai", "config_noop", device_id, "config identical; skip", "completed")
+        return f"Config {device_id} sudah sama dengan usulan. Tidak ada perubahan diterapkan."
+
     diff = "\n".join(difflib.unified_diff(
         old_cfg.splitlines(), new_cfg.splitlines(),
         fromfile=f"{device_id} (running)", tofile=f"{device_id} (proposed)", lineterm="",
@@ -160,10 +173,8 @@ async def propose_and_apply_config_change(device_id: str, new_commands: str, rea
             ops_db.add_audit("ai", "config_apply_failed", device_id, apply_res.stderr, "failed")
             return f"Apply SSH gagal: {apply_res.stderr}"
 
-        # Verify: pastikan perangkat masih reachable & config bisa dibaca
         after = await ssh_driver.ssh_get_running_config(dev)
         if not after.ok:
-            # Auto-rollback ke konfigurasi lama
             rb = await ssh_driver.ssh_apply_config(dev, old_cfg)
             rb_v = ops_db.rollback_config(device_id, backup_v, note="auto-rollback: verify failed")
             ops_db.add_audit(
@@ -221,16 +232,22 @@ async def get_device_health(device_id: str) -> str:
     )
     if not dev:
         return f"Device {device_id} not found."
-    ifaces = ops_db.query_all_cached(
+    ifaces = ops_db.query_all(
         "SELECT name, status, rx_errors, tx_utilization, description FROM interfaces WHERE device_id=%s",
         (device_id,),
     )
-    bad = [i for i in ifaces if i["rx_errors"] > 0 or i["status"] != "up"]
+    bad = [
+        i for i in ifaces
+        if (i.get("rx_errors") or 0) > 0 or (i.get("status") or "").lower() != "up"
+    ]
     latest = ops_db.get_latest_config(device_id)
     lines = [f"Device {dev['id']} ({dev['name']}) status={dev['status']} vendor={dev['vendor']} site={dev['site']}"]
     if bad:
         for i in bad:
-            lines.append(f"  ABNORMAL {i['name']}: status={i['status']} rx_errors={i['rx_errors']} util={i['tx_utilization']}% desc={i['description']}")
+            lines.append(
+                f"  ABNORMAL {i['name']}: status={i['status']} rx_errors={i['rx_errors']} "
+                f"util={i['tx_utilization']}% desc={i['description']}"
+            )
     else:
         lines.append("  All interfaces healthy.")
     if latest:

@@ -1,4 +1,4 @@
-﻿"""The vornet-agent agent."""
+﻿"""VORNET Agent graph."""
 
 from __future__ import annotations
 
@@ -11,9 +11,7 @@ from vornet_agent.middleware import MIDDLEWARE
 from vornet_agent.prompts import SYSTEM_PROMPT
 from vornet_agent.tools import TOOLS
 
-# Initialize primary model with max_retries=0 so 429 errors from Groq
-# propagate immediately to ModelFallbackMiddleware instead of waiting
-# for Groq SDK's internal 22s retry.
+# max_retries=0 → 429 langsung lempar ke ModelFallbackMiddleware (tidak nunggu 22s)
 primary_model = init_chat_model(
     settings.model_identifier,
     temperature=0,
