@@ -1,4 +1,4 @@
-﻿"""Postgres/Neon operational DB layer for VORNET Agent."""
+"""Postgres/Neon operational DB layer for VORNET Agent."""
 
 from __future__ import annotations
 
@@ -104,7 +104,16 @@ def get_latest_config(device_id: str) -> dict | None:
 def backup_config(device_id: str, note: str = "auto-backup before change") -> int:
     latest = get_latest_config(device_id)
     if not latest:
-        raise ValueError(f"No existing config for device {device_id}")
+        dev = query_one("SELECT live_config FROM devices WHERE id=%s", (device_id,))
+        content = (dev or {}).get("live_config") or ""
+        if not content:
+            raise ValueError(f"No existing config for device {device_id}")
+        execute(
+            "INSERT INTO config_snapshots (device_id, version, content, note, source) "
+            "VALUES (%s,%s,%s,%s,%s)",
+            (device_id, 1, content, "initial baseline (auto)", "system"),
+        )
+        return 1
     new_v = latest["version"] + 1
     execute(
         "INSERT INTO config_snapshots (device_id, version, content, note, source) "
@@ -117,8 +126,18 @@ def backup_config(device_id: str, note: str = "auto-backup before change") -> in
 def update_config_content(device_id: str, new_content: str, note: str) -> int:
     latest = get_latest_config(device_id)
     if not latest:
-        raise ValueError(f"No existing config for device {device_id}")
-    new_v = latest["version"] + 1
+        # fallback: buat v1 dulu dari live_config lama (jika ada), lalu v2
+        dev = query_one("SELECT live_config FROM devices WHERE id=%s", (device_id,))
+        old = (dev or {}).get("live_config") or ""
+        execute(
+            "INSERT INTO config_snapshots (device_id, version, content, note, source) "
+            "VALUES (%s,%s,%s,%s,%s)",
+            (device_id, 1, old, "initial baseline (auto)", "system"),
+        )
+        new_v = 2
+    else:
+        new_v = latest["version"] + 1
+
     execute(
         "INSERT INTO config_snapshots (device_id, version, content, note, source) "
         "VALUES (%s,%s,%s,%s,%s)",
