@@ -1,4 +1,4 @@
-﻿"""Tool registry."""
+"""Tool registry."""
 
 from vornet_agent.tools.builtin import calculate, get_current_time
 from vornet_agent.tools.memory import recall_memory, save_memory
@@ -10,6 +10,7 @@ from vornet_agent.network.tools import (
     list_devices,
     propose_and_apply_config_change,
     rollback_device_config,
+    test_device_ssh,
 )
 from vornet_agent.network.ticket_tools import (
     get_ticket,
@@ -31,6 +32,7 @@ TOOLS = [
     get_running_config,
     propose_and_apply_config_change,
     rollback_device_config,
+    test_device_ssh,
     resolve_alert,
     escalate_alert,
     list_tickets,

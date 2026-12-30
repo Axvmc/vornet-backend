@@ -1,4 +1,4 @@
-﻿"""Network tools backed by Neon Postgres + optional Secure SSH driver."""
+"""Network tools backed by Neon Postgres + optional Secure SSH driver."""
 
 from __future__ import annotations
 
@@ -143,7 +143,6 @@ async def propose_and_apply_config_change(device_id: str, new_commands: str, rea
     else:
         new_cfg = old_cfg.rstrip() + "\n" + new_commands.strip() + "\n"
 
-    # Idempotent guard: jangan backup/apply kalau config sudah sama persis
     if new_cfg.strip() == old_cfg.strip():
         ops_db.add_audit("ai", "config_noop", device_id, "config identical; skip", "completed")
         return f"Config {device_id} sudah sama dengan usulan. Tidak ada perubahan diterapkan."
@@ -253,3 +252,51 @@ async def get_device_health(device_id: str) -> str:
     if latest:
         lines.append(f"  latest_config=v{latest['version']} note={latest['note']}")
     return "\n".join(lines)
+
+
+# ===== BARU: test SSH + helper polling (nggak wajib dipanggil AI) =====
+
+@tool
+async def test_device_ssh(device_id: str) -> str:
+    """Test SSH connection end-to-end to a device (auth + network + host-key)."""
+    dev = ops_db.query_one(
+        "SELECT id::text, name, ip, vendor, ssh_host, ssh_port, ssh_user, ssh_password FROM devices WHERE id=%s",
+        (device_id,),
+    )
+    if not dev:
+        return f"Device {device_id} not found."
+    if not dev.get("ssh_host"):
+        return f"Device {device_id} belum punya ssh_host. Register SSH dulu."
+    res = await ssh_driver.ssh_test_connection(dev)
+    if not res.ok:
+        return f"SSH test FAILED untuk {dev['name']}: {res.stderr}"
+    return f"SSH test OK untuk {dev['name']}:\n{res.stdout[:400]}"
+
+
+async def poll_devices_once() -> int:
+    """Satu putaran cek health semua device yang ssh_registered=true.
+
+    Return jumlah device yang berhasil dicek. Dipanggil dari scheduler/cron,
+    bukan dari AI tool (biar nggak numpuk di conversation).
+    """
+    try:
+        rows = ops_db.query_all(
+            "SELECT id::text, name, ip, vendor, ssh_host, ssh_port, ssh_user, ssh_password "
+            "FROM devices WHERE ssh_registered=true AND ssh_host IS NOT NULL"
+        )
+    except Exception:
+        return 0
+
+    checked = 0
+    for d in rows or []:
+        try:
+            r = await ssh_driver.ssh_verify_health(d)
+            status = "up" if r.get("ok") else "down"
+            # Update kolom status + last_seen_at kalau ops_db punya helper-nya.
+            updater = getattr(ops_db, "update_device_status", None)
+            if callable(updater):
+                updater(d["id"], status)
+            checked += 1
+        except Exception:
+            continue
+    return checked
